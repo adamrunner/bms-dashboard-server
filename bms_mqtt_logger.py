@@ -95,6 +95,7 @@ MQTT_AVAILABILITY_TOPIC = os.getenv(
     "bms/availability/+"
 )
 MQTT_CHARGER_TOPIC = os.getenv("MQTT_CHARGER_TOPIC", "charger/telemetry/+")
+MQTT_EVENTS_TOPIC = os.getenv("MQTT_EVENTS_TOPIC", "bms/events/+")
 DATABASE_PATH = os.getenv("DATABASE_PATH", "bms_telemetry.db")
 
 # The container healthcheck reads this file. It must report MQTT connectivity
@@ -766,6 +767,155 @@ _health_state = {
 }
 
 
+# Diagnostic event journal lines from esp32-sim7670g (event schema v1), sent
+# as newline-delimited JSON. Events carry no device ID; it comes from the
+# topic, which the broker ACL ties to the publishing device's username.
+EVENT_SCHEMA_VERSION = 1
+EVENT_SEVERITIES = {'debug', 'info', 'warn', 'error', 'critical'}
+EVENT_TEXT_LIMITS = {
+    'time_source': 8, 'component': 32, 'event': 48, 'reason': 64,
+}
+MAX_EVENT_DETAILS_BYTES = 1024
+EVENT_INSERT_COLUMNS = [
+    'device_id', 'boot_id', 'event_sequence', 'schema_version', 'uptime_ms',
+    'wall_time', 'time_source', 'component', 'event', 'severity', 'reason',
+    'details', 'received_at',
+]
+EVENT_INSERT_SQL = (
+    f"INSERT INTO device_events ({', '.join(EVENT_INSERT_COLUMNS)}) "
+    f"VALUES ({', '.join('?' for _ in EVENT_INSERT_COLUMNS)}) "
+    "ON CONFLICT (device_id, boot_id, event_sequence) DO NOTHING"
+)
+
+
+def _event_int(event: dict, key: str, minimum: int, maximum: int) -> int:
+    value = event.get(key)
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{key} must be a number")
+    if isinstance(value, float):
+        if not value.is_integer():
+            raise ValueError(f"{key} must be a whole number")
+        value = int(value)
+    if not minimum <= value <= maximum:
+        raise ValueError(f"{key} is out of range")
+    return value
+
+
+def normalize_event(line: str, device_id: str, received_at: int) -> list:
+    """Validate one schema-v1 event line; return values in EVENT_INSERT_COLUMNS order."""
+    try:
+        event = json.loads(line)
+    except json.JSONDecodeError:
+        raise ValueError("line is not valid JSON") from None
+    if not isinstance(event, dict):
+        raise ValueError("event must be a JSON object")
+    schema_version = _event_int(event, 'schema_version', 0, 1_000)
+    if schema_version != EVENT_SCHEMA_VERSION:
+        raise ValueError(f"unsupported event schema_version {schema_version}")
+    boot_id = event.get('boot_id')
+    if not isinstance(boot_id, str) or not BOOT_ID_RE.fullmatch(boot_id):
+        raise ValueError("boot_id must be a valid boot ID")
+    sequence = _event_int(event, 'event_sequence', 1, MAX_DELIVERY_SEQUENCE)
+    uptime_ms = _event_int(event, 'uptime_ms', 0, 2**63 - 1)
+    wall_time = None
+    if event.get('wall_time') is not None:
+        wall_time = _event_int(event, 'wall_time', 0, 2**63 - 1)
+    texts = {}
+    for key, limit in EVENT_TEXT_LIMITS.items():
+        value = event.get(key)
+        if not isinstance(value, str) or len(value) > limit:
+            raise ValueError(f"{key} must be a string of at most {limit} characters")
+        texts[key] = value
+    if not texts['component'] or not texts['event']:
+        raise ValueError("component and event must not be empty")
+    severity = event.get('severity')
+    if severity not in EVENT_SEVERITIES:
+        raise ValueError(f"severity {severity!r} is not recognized")
+    details = event.get('details', {})
+    if not isinstance(details, dict):
+        raise ValueError("details must be a JSON object")
+    details_json = json.dumps(details, separators=(',', ':'), sort_keys=True)
+    if len(details_json.encode('utf-8')) > MAX_EVENT_DETAILS_BYTES:
+        raise ValueError("details are too large")
+    return [
+        device_id, boot_id, sequence, schema_version, uptime_ms, wall_time,
+        texts['time_source'], texts['component'], texts['event'], severity,
+        texts['reason'], details_json, received_at,
+    ]
+
+
+_event_counters = {
+    'events_inserted': 0,
+    'events_duplicates_suppressed': 0,
+    'events_rejected': 0,
+}
+
+
+def insert_event_data(payload: str, topic: str) -> dict:
+    """Store each event line in one bms/events payload; repeats are dropped."""
+    result = {'inserted': 0, 'duplicates': 0, 'rejected': 0}
+    conn = None
+    try:
+        device_id = topic.rsplit('/', 1)[-1]
+        if len(device_id) > 64 or not DEVICE_ID_RE.fullmatch(device_id):
+            logger.warning("Rejected event payload on topic %s: bad device ID", topic)
+            result['rejected'] += 1
+            return result
+        if len(payload.encode('utf-8')) > MAX_TELEMETRY_PAYLOAD_BYTES:
+            logger.warning(
+                f"Rejected event payload over {MAX_TELEMETRY_PAYLOAD_BYTES} bytes"
+            )
+            result['rejected'] += 1
+            return result
+        received_at = int(time.time())
+        rows_to_insert = []
+        for line in payload.splitlines():
+            if not line.strip():
+                continue
+            try:
+                rows_to_insert.append(normalize_event(line, device_id, received_at))
+            except ValueError as exc:
+                logger.warning(f"Rejected event line from {device_id}: {exc}")
+                result['rejected'] += 1
+
+        if not rows_to_insert:
+            if not result['rejected']:
+                logger.warning("No events found in MQTT payload")
+            return result
+
+        conn = create_db_connection(use_row_factory=False)
+        cursor = conn.cursor()
+        for values in rows_to_insert:
+            cursor.execute(EVENT_INSERT_SQL, values)
+            if cursor.rowcount == 0:
+                result['duplicates'] += 1
+            else:
+                result['inserted'] += 1
+        conn.commit()
+        logger.info(
+            "Stored %d event(s) from %s, %d already present",
+            result['inserted'], device_id, result['duplicates']
+        )
+
+    except Exception as e:
+        logger.error(f"Failed to insert event data: {e}")
+        if conn:
+            conn.rollback()
+        result['inserted'] = 0
+        result['duplicates'] = 0
+    finally:
+        if conn:
+            conn.close()
+        with _telemetry_counters_lock:
+            _event_counters['events_inserted'] += result['inserted']
+            _event_counters['events_duplicates_suppressed'] += result['duplicates']
+            _event_counters['events_rejected'] += result['rejected']
+            counters = dict(_event_counters)
+        if any(result.values()):
+            update_health_state(**counters)
+    return result
+
+
 def update_health_state(**changes) -> None:
     """Record logger liveness to disk for the container healthcheck.
 
@@ -823,13 +973,15 @@ def on_connect(client, userdata, flags, rc):
             (MQTT_STATUS_TOPIC, 1),
             (MQTT_AVAILABILITY_TOPIC, 1),
             (MQTT_CHARGER_TOPIC, 0),
+            (MQTT_EVENTS_TOPIC, 1),
         ])
         logger.info(
-            "Subscribed to topics: %s, %s, %s, and %s, result=%s, mid=%s",
+            "Subscribed to topics: %s, %s, %s, %s, and %s, result=%s, mid=%s",
             MQTT_TOPIC,
             MQTT_STATUS_TOPIC,
             MQTT_AVAILABILITY_TOPIC,
             MQTT_CHARGER_TOPIC,
+            MQTT_EVENTS_TOPIC,
             result,
             mid
         )
@@ -859,6 +1011,8 @@ def on_message(client, userdata, msg):
             insert_telemetry_data(payload, msg.topic)
         elif mqtt.topic_matches_sub(MQTT_CHARGER_TOPIC, msg.topic):
             insert_charger_data(payload, msg.topic)
+        elif mqtt.topic_matches_sub(MQTT_EVENTS_TOPIC, msg.topic):
+            insert_event_data(payload, msg.topic)
         else:
             logger.warning("Ignoring message on unexpected topic: %s", msg.topic)
         

@@ -89,6 +89,12 @@ This is a **Battery Management System (BMS) telemetry monitoring system** with t
   overlaid on Pack Current. Raw state/mode/fault registers are decoded in
   `charger_registers.py`; output power is derived as
   `aux_battery_v * charge_current_a` because `output_w` reads 0.
+- **Diagnostic events**: the gateway uploads its SD event journal (event
+  schema v1, newline-delimited JSON, several events per message) on
+  `bms/events/<device_id>`; the logger stores each line in `device_events`,
+  dropping repeats on `(device_id, boot_id, event_sequence)` because the
+  gateway re-sends after outages. `wall_time` is NULL for events recorded
+  before the clock was set. The dashboard does not show events yet.
 
 ### 2. Web Dashboard 
 - **Flask application** (`dashboard_server.py`) with Flask-SocketIO for real-time updates

@@ -61,6 +61,11 @@ EXPECTED_COLUMN_ORDER = {
         "current_limit_a", "daily_ah", "daily_kwh", "total_ah", "total_kwh",
         "timestamp_valid", "received_at",
     ],
+    "device_events": [
+        "id", "device_id", "boot_id", "event_sequence", "schema_version",
+        "uptime_ms", "wall_time", "time_source", "component", "event",
+        "severity", "reason", "details", "received_at",
+    ],
 }
 
 

@@ -209,3 +209,33 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_charger_sample_identity
     ON charger_telemetry(device_id, timestamp, elapsed_sec);
 CREATE INDEX IF NOT EXISTS idx_charger_received
     ON charger_telemetry(received_at);
+
+-- Diagnostic events from the esp32-sim7670g event journal (schema v1),
+-- uploaded from the gateway's SD card on MQTT bms/events/<device_id> as
+-- newline-delimited JSON. The gateway re-sends after outages and whenever its
+-- upload cursor is reset, so (device_id, boot_id, event_sequence) identifies
+-- an event and repeats are dropped. wall_time is NULL for events recorded
+-- before the clock was set; order those by boot_id + event_sequence.
+CREATE TABLE IF NOT EXISTS device_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    device_id TEXT NOT NULL,
+    boot_id TEXT NOT NULL,
+    event_sequence INTEGER NOT NULL,
+    schema_version INTEGER NOT NULL,
+    uptime_ms INTEGER NOT NULL,
+    wall_time INTEGER,
+    time_source TEXT NOT NULL,
+    component TEXT NOT NULL,
+    event TEXT NOT NULL,
+    severity TEXT NOT NULL,
+    reason TEXT NOT NULL,
+    details TEXT NOT NULL,
+    received_at INTEGER NOT NULL
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_device_events_identity
+    ON device_events(device_id, boot_id, event_sequence);
+CREATE INDEX IF NOT EXISTS idx_device_events_device_received
+    ON device_events(device_id, received_at);
+CREATE INDEX IF NOT EXISTS idx_device_events_device_wall_time
+    ON device_events(device_id, wall_time);
